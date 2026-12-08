@@ -4,6 +4,7 @@
   詳細な変更履歴: 修正履歴/39_稼働モニター/CHANGELOG.md
   設計案: 修正履歴/39_稼働モニター/設計案.md
 
+  2026-12-09 露出の固定の判定を直す（自動でなくなれば成功。Androidは 'none' と返す）。開き直したら固定した露出時間で掛け直す（v0.2）
   2026-12-08 Phase 0（実機検証）用の撮影ページを新規作成（v0.1）
 -->
 <html lang="ja">
@@ -134,7 +135,7 @@
 // GASから配られたとき（mode=gas）は google.script.run で、GASの外に置いたとき（URLに api= がある）は POST で送る
 // ============================================================
 'use strict';
-const PAGE_VER = 'p0-v0.1';
+const PAGE_VER = 'p0-v0.2';
 const W = 160, H = 120;            // 解析に使う画像の大きさ
 const RECORD_MS = 10000;           // 記録の間隔（10秒・固定）
 const WAIT_SEND_MS = 5 * 60000;    // 待機中の生存の合図の間隔
@@ -328,7 +329,10 @@ async function lockExposure(silent) {
     const adv = {};
     if (modes.indexOf('manual') >= 0) {
       adv.exposureMode = 'manual';
-      if (before.exposureTime) adv.exposureTime = before.exposureTime;   // 今の明るさのまま固定する
+      // ボタンで固定するときは今の明るさのまま。カメラを開き直したとき（silent）は、ボタンで固定したときの露出時間に戻す
+      // （開き直した直後は自動露出が落ち着いておらず、その瞬間の値で固定すると明るさの基準がずれるため）
+      const t = (silent && S.lockedExposureTime) ? S.lockedExposureTime : before.exposureTime;
+      if (t) adv.exposureTime = t;
     } else if (modes.indexOf('single-shot') >= 0) {
       adv.exposureMode = 'single-shot';                                   // 1回だけ自動で合わせて、その後は固定
     } else {
@@ -340,15 +344,27 @@ async function lockExposure(silent) {
     await track.applyConstraints({ advanced: [adv] });
     const after = track.getSettings();
     const note = '露出: ' + (before.exposureMode || '?') + '→' + (after.exposureMode || '?') +
+      (after.exposureTime ? '／露出時間 ' + after.exposureTime : '') +
       (after.whiteBalanceMode ? '／色: ' + after.whiteBalanceMode : '');
-    const done = after.exposureMode === adv.exposureMode;
-    ev('露出', (done ? '固定できた' : '指示は通ったが方式が変わっていない') + '（' + note + '）');
-    if (!silent) setCheck('c4', done ? 'ok' : 'ng', (done ? '固定できた。' : '方式が変わらない。') + note);
-    S.lockExposure = done; store.set('settings', S);
+    // 自動（continuous）でなくなれば固定できたとみなす。
+    // Android の Chrome は manual を指示しても 'none' と返す（2026-12-09 実機。v0.1 はこれを失敗と判定していた）
+    const done = !!after.exposureMode && after.exposureMode !== 'continuous';
+    ev('露出', (silent ? '開き直し後の掛け直し：' : '') + (done ? '固定できた' : '固定できていない（自動のまま）') + '（' + note + '）');
+    if (!silent) {
+      setCheck('c4', done ? 'ok' : 'ng', done
+        ? '固定できた（' + note + '）。明かりを消す・点けるをして、「明るさ」が変わったまま戻らなければ本当に固定できている'
+        : '固定できていない（' + note + '）');
+      // 設定を変えるのはボタンで固定したときだけ（開き直し後の一時的な失敗で、固定の設定を消さない）
+      S.lockExposure = done;
+      S.lockedExposureTime = (done && after.exposureTime) ? after.exposureTime : null;
+      store.set('settings', S);
+    }
   } catch (e) {
-    ev('露出', '固定できない：' + e.message);
-    if (!silent) setCheck('c4', 'ng', '固定できない：' + e.message + '（基準エリアで明るさの変化を吸収する方式にする）');
-    S.lockExposure = false; store.set('settings', S);
+    ev('露出', (silent ? '開き直し後の掛け直し：' : '') + '固定できない：' + e.message);
+    if (!silent) {
+      setCheck('c4', 'ng', '固定できない：' + e.message + '（基準エリアで明るさの変化を吸収する方式にする）');
+      S.lockExposure = false; S.lockedExposureTime = null; store.set('settings', S);
+    }
   }
 }
 
