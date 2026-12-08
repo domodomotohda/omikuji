@@ -20,6 +20,7 @@
 ## このリポジトリについて
 
 - `index.html` **1枚だけ**の静的サイト。ビルド手順もnpmパッケージも無い
+- **`kadou/index.html` は別アプリ（稼働モニターの撮影ページ）の相乗り**（2026-12-08〜）。おみくじとは無関係。正本は非公開リポジトリ `gas-projects` の `39_稼働モニター/index.html` で、**ここは写しなので手で直さない**。経緯は `CHANGELOG.md` の 2026-12-08
 - `main` にpushすると **Vercelが自動で本番を更新する**（`claude/*` ブランチはプレビューのみ）
 - **正式な公開URLは https://app.tohda.com/**（管理しているサブドメイン）。
   `https://omikuji-three.vercel.app` はVercelが自動で付ける既定のURLで、中身は同じもの
