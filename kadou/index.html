@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<!--
+  39_稼働モニター
+  詳細な変更履歴: 修正履歴/39_稼働モニター/CHANGELOG.md
+  設計案: 修正履歴/39_稼働モニター/設計案.md
+
+  2026-12-08 Phase 0（実機検証）用の撮影ページを新規作成（v0.1）
+-->
+<html lang="ja">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>稼働モニター（Phase 0）</title>
+<style>
+  /* 画面は黒地。長時間点けっぱなしにするので、明るい色の面積を小さくして電力と発熱を抑える */
+  :root { --fg:#d7dde3; --dim:#7d8790; --ok:#3fb27f; --ng:#e5534b; --warn:#d4a72c; --line:#262c33; --bg:#000; --card:#0d1117; --accent:#4c8dff; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:var(--fg); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; font-size:15px; }
+  body { padding:12px 12px 40px; }
+  h1 { font-size:15px; font-weight:600; margin:0; color:var(--dim); }
+  .top { display:flex; justify-content:space-between; align-items:baseline; gap:8px; }
+  .clock { font-size:44px; font-weight:300; letter-spacing:1px; font-variant-numeric:tabular-nums; margin:6px 0 0; }
+  .state { font-size:18px; font-weight:600; }
+  .state.on { color:var(--ok); } .state.wait { color:var(--dim); } .state.err { color:var(--ng); } .state.test { color:var(--warn); }
+  .bar { height:14px; background:var(--line); border-radius:7px; overflow:hidden; margin:10px 0 4px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .3s; }
+  .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:6px; margin:10px 0; }
+  .cell { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:7px 9px; }
+  .cell .k { font-size:12px; color:var(--dim); }
+  .cell .v { font-size:15px; font-variant-numeric:tabular-nums; word-break:break-all; }
+  .btns { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin:12px 0; }
+  button { background:#161b22; color:var(--fg); border:1px solid #30363d; border-radius:8px; padding:12px 8px; font-size:15px; }
+  button.primary { background:#1f6feb; border-color:#1f6feb; color:#fff; font-weight:600; }
+  button:active { opacity:.7; }
+  h2 { font-size:14px; color:var(--dim); margin:18px 0 6px; font-weight:600; }
+  .checks .row { display:flex; gap:8px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .checks .mark { width:22px; flex:none; text-align:center; }
+  .checks .name { width:118px; flex:none; }
+  .checks .note { color:var(--dim); font-size:13px; word-break:break-all; }
+  .ok { color:var(--ok); } .ng { color:var(--ng); } .warn { color:var(--warn); }
+  .log { font-size:12px; color:var(--dim); font-family:ui-monospace,Menlo,monospace; white-space:pre-wrap; word-break:break-all; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; margin-top:10px; }
+  .panel label { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 0; font-size:14px; }
+  .panel input, .panel select { background:#000; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px; font-size:15px; width:150px; }
+  .hint { font-size:12px; color:var(--dim); line-height:1.6; }
+  .msg { padding:10px; border-radius:8px; margin:10px 0; display:none; line-height:1.6; }
+  .msg.show { display:block; }
+  .msg.ng { background:#2d1214; border:1px solid var(--ng); color:#f5c2bf; }
+  /* 映像は普段ほぼ見えない大きさにしておく（display:none にすると映像の更新が止まる端末があるため） */
+  #video { position:fixed; right:0; bottom:0; width:2px; height:2px; opacity:.01; pointer-events:none; }
+  #video.preview { width:100%; height:auto; opacity:1; position:relative; display:block; border-radius:8px; margin-top:8px; }
+  /* 触らない時間が続いたら暗くする。時計と状態だけうっすら残す */
+  #dimmer { position:fixed; inset:0; background:#000; display:none; z-index:10; color:#333; align-items:center; justify-content:center; flex-direction:column; }
+  #dimmer.show { display:flex; }
+  #dimmer .c { font-size:40px; font-weight:300; font-variant-numeric:tabular-nums; }
+  #dimmer .s { font-size:14px; margin-top:6px; }
+</style>
+</head>
+<body>
+  <div class="top"><h1>稼働モニター Phase 0</h1><span class="hint" id="devLabel"></span></div>
+  <div class="clock" id="clock">--:--:--</div>
+  <div class="state wait" id="state">準備中</div>
+
+  <div class="msg ng" id="msg"></div>
+
+  <div class="bar"><div id="motionBar"></div></div>
+  <div class="hint" id="motionText">動き —</div>
+
+  <div class="grid">
+    <div class="cell"><div class="k">最終送信</div><div class="v" id="vSend">—</div></div>
+    <div class="cell"><div class="k">未送信</div><div class="v" id="vQueue">—</div></div>
+    <div class="cell"><div class="k">電池</div><div class="v" id="vBat">—</div></div>
+    <div class="cell"><div class="k">画面消灯防止</div><div class="v" id="vWake">—</div></div>
+    <div class="cell"><div class="k">連続して計測</div><div class="v" id="vRun">—</div></div>
+    <div class="cell"><div class="k">処理（1回あたり）</div><div class="v" id="vProc">—</div></div>
+    <div class="cell"><div class="k">カメラ</div><div class="v" id="vCam">—</div></div>
+    <div class="cell"><div class="k">記録先</div><div class="v" id="vDest">—</div></div>
+  </div>
+
+  <div class="btns">
+    <button class="primary" id="bStart">カメラを開始</button>
+    <button id="bPreview">映像を見る（10秒）</button>
+    <button id="bExpo">露出を固定</button>
+    <button id="bRestart">自動再開テスト</button>
+    <button id="bReload">再読み込みテスト</button>
+    <button id="bSettings">設定</button>
+  </div>
+  <video id="video" playsinline muted autoplay></video>
+
+  <div class="panel" id="settings" style="display:none">
+    <label>端末の名前 <input id="sDevice" maxlength="30"></label>
+    <label>計測のしかた
+      <select id="sMode">
+        <option value="schedule">時間割に従う</option>
+        <option value="always">常に計測（耐久テスト）</option>
+        <option value="stop">止める</option>
+      </select></label>
+    <label>開始時刻 <input id="sStart" type="time"></label>
+    <label>終了時刻 <input id="sEnd" type="time"></label>
+    <label>1秒あたりの解析回数 <input id="sFps" type="number" min="0.5" max="10" step="0.5"></label>
+    <label>点の変化とみなす差（0〜255） <input id="sPix" type="number" min="5" max="100"></label>
+    <label>動きありとみなす割合（%） <input id="sMot" type="number" min="0.1" max="50" step="0.1"></label>
+    <label>送信の間隔（秒） <input id="sSend" type="number" min="10" max="600"></label>
+    <label>毎日の再読み込み（空欄＝しない） <input id="sReload" type="time"></label>
+    <label>暗くするまで（秒） <input id="sDim" type="number" min="10" max="3600"></label>
+    <label>自動再開テストで止める（分） <input id="sRestartMin" type="number" min="1" max="120"></label>
+    <div class="btns"><button class="primary" id="bSave">保存</button><button id="bClose">閉じる</button></div>
+    <div class="btns"><button id="bClear">検証の結果を消す</button></div>
+    <div class="hint">記録は10秒に1行（固定）。設定はこの端末の中にだけ保存されます。</div>
+  </div>
+
+  <h2>検証の結果</h2>
+  <div class="checks" id="checks"></div>
+  <div class="hint" style="margin-top:6px">③の温度は数字では取れません。2時間後に端末の裏を触って、熱すぎないかを見てください。</div>
+
+  <h2>直近の出来事</h2>
+  <div class="log" id="log"></div>
+
+  <h2>端末の情報</h2>
+  <div class="log" id="feat"></div>
+
+  <div id="dimmer"><div class="c" id="dClock"></div><div class="s" id="dState"></div></div>
+
+  <canvas id="cv" width="160" height="120" style="display:none"></canvas>
+
+<script id="cfg" type="application/json"><?!= cfgJson ?></script>
+<script>
+// ============================================================
+// Phase 0 撮影ページ
+//  - カメラ映像を 1秒に2回・白黒160×120 で前の瞬間と比べ、10秒ごとに「動いていた割合」を1行にする
+//  - 1分ごとに「生存の合図＋行＋出来事」をまとめて送る（送れなかった分は端末に溜めて再送）
+//  - ①〜⑤の検証の結果を画面に出す
+// GASから配られたとき（mode=gas）は google.script.run で、GASの外に置いたとき（URLに api= がある）は POST で送る
+// ============================================================
+'use strict';
+const PAGE_VER = 'p0-v0.1';
+const W = 160, H = 120;            // 解析に使う画像の大きさ
+const RECORD_MS = 10000;           // 記録の間隔（10秒・固定）
+const WAIT_SEND_MS = 5 * 60000;    // 待機中の生存の合図の間隔
+const MAX_ROWS = 20000, MAX_EVENTS = 1000, BATCH_ROWS = 2000;
+
+// ---------- 設定の読み込み ----------
+const CFG = (() => {
+  try { return JSON.parse(document.getElementById('cfg').textContent); }
+  catch (e) {
+    // GASの外で開いたとき（テンプレートが展開されていない）：URLの api= と k= を使う
+    const q = new URLSearchParams(location.search);
+    return { k: q.get('k') || '', mode: q.get('api') ? 'post' : 'local', api: q.get('api') || '' };
+  }
+})();
+
+const DEFAULTS = { mode: 'schedule', start: '08:00', end: '20:00', fps: 2, pixDiff: 25, motionPct: 2,
+  sendSec: 60, reloadAt: '', dimSec: 30, restartMin: 3, lockExposure: false };
+const store = {
+  get(key, def) { try { const v = localStorage.getItem('p0_' + key); return v === null ? def : JSON.parse(v); } catch (e) { return def; } },
+  set(key, v) { try { localStorage.setItem('p0_' + key, JSON.stringify(v)); } catch (e) { /* 容量超過などは無視 */ } },
+};
+let S = Object.assign({}, DEFAULTS, store.get('settings', {}));
+let deviceId = store.get('device', '');
+if (!deviceId) { deviceId = 'android-' + Math.random().toString(36).slice(2, 6); store.set('device', deviceId); }
+
+// ---------- 状態 ----------
+const $ = id => document.getElementById(id);
+const video = $('video');
+const ctx = $('cv').getContext('2d', { willReadFrequently: true });
+const pageStart = Date.now();
+let stream = null, track = null, camState = 'off', camRes = '—', camStartedOnce = false;
+let prevGray = null;
+let acc = newAcc();                  // 10秒分の集計
+let minute = newMinute();            // 送信1回分の集計
+let live = { pct: 0, bright: 0 };
+let rowsQ = store.get('rowsQ', []);  // 未送信の行
+let eventsQ = store.get('eventsQ', []);
+let sending = false, sendStartedAt = 0, lastSendAt = 0, lastSendOk = null, failStreak = 0, skewSec = null;
+let wakeLock = null, wakeState = '未取得';
+let battery = null;
+let lastTick = Date.now(), lastWindow = Math.floor(Date.now() / RECORD_MS);
+let runSince = null, runBestMin = store.get('runBestMin', 0);
+let restartTestUntil = 0;
+let lastVideoTime = -1, videoFrozen = false, lastFrozenFixAt = 0;
+let lastTouch = Date.now();
+let lastBatCheckAt = 0, lastCamErrorAt = 0;
+let analyzeTimer = null;
+let checks = store.get('checks', {});
+let logLines = [];
+
+function newAcc() { return { n: 0, moving: 0, sumPct: 0, nb: 0, sumBright: 0 }; }
+function newMinute() { return { n: 0, procSum: 0, procMax: 0, motionSum: 0, rows: 0, bright: 0 }; }
+
+// ---------- 出来事（イベント）の記録 ----------
+function ev(type, detail) {
+  const t = Date.now();
+  eventsQ.push([t, type, String(detail || '')]);
+  if (eventsQ.length > MAX_EVENTS) eventsQ.splice(0, eventsQ.length - MAX_EVENTS);
+  store.set('eventsQ', eventsQ);
+  logLines.unshift(hhmmss(new Date(t)) + ' ' + type + '：' + detail);
+  logLines = logLines.slice(0, 15);
+  $('log').textContent = logLines.join('\n');
+}
+
+// ---------- 検証の結果（①〜⑤） ----------
+const CHECK_DEFS = [
+  ['c1', '① カメラ', '「カメラを開始」を押す'],
+  ['cw', '② 画面消灯防止', 'カメラ開始と同時に試す'],
+  ['c2', '② 連続2時間', '計測中のまま置いておく'],
+  ['c3', '③ 電池', '計測中に自動で測る'],
+  ['c4', '④ 露出の固定', '「露出を固定」を押す'],
+  ['c5', '⑤ 自動再開', '「自動再開テスト」を押す'],
+  ['c5r', '⑤ 再読み込み後', '「再読み込みテスト」を押す'],
+];
+function setCheck(id, s, note) {
+  checks[id] = { s: s, note: note, t: Date.now() };
+  store.set('checks', checks);
+  renderChecks();
+}
+function renderChecks() {
+  const box = $('checks');
+  box.textContent = '';
+  CHECK_DEFS.forEach(([id, name, how]) => {
+    const c = checks[id];
+    const row = document.createElement('div'); row.className = 'row';
+    const m = document.createElement('div'); m.className = 'mark';
+    m.textContent = !c ? '・' : c.s === 'ok' ? '✅' : c.s === 'ng' ? '❌' : '…';
+    const n = document.createElement('div'); n.className = 'name'; n.textContent = name;
+    const note = document.createElement('div'); note.className = 'note';
+    note.textContent = c ? c.note + '（' + mdhm(new Date(c.t)) + '）' : '未実施：' + how;
+    row.append(m, n, note); box.append(row);
+  });
+}
+
+// ---------- 時刻の表示 ----------
+function pad(n) { return String(n).padStart(2, '0'); }
+function hhmmss(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
+function hhmm(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+function mdhm(d) { return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hhmm(d); }
+
+// ---------- 計測するかどうか ----------
+function shouldMeasure(now) {
+  if (restartTestUntil > now.getTime()) return false;
+  if (S.mode === 'stop') return false;
+  if (S.mode === 'always') return true;
+  const t = hhmm(now);
+  return S.start <= S.end ? (t >= S.start && t < S.end) : (t >= S.start || t < S.end);   // 日をまたぐ時間割にも対応
+}
+
+// ---------- カメラ ----------
+async function startCamera(reason) {
+  if (camState === 'on' || camState === 'starting') return true;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    camState = 'error';
+    ev('カメラ開始失敗', reason + '／この画面ではカメラの機能そのものが無い（navigator.mediaDevices が無い）');
+    setCheck('c1', 'ng', 'カメラの機能が無い。案B（GASの外に置く）が必要');
+    showMsg('この画面ではカメラが使えません（機能が無い）。');
+    return false;
+  }
+  camState = 'starting';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 10, max: 15 } },
+    });
+    track = stream.getVideoTracks()[0];
+    video.srcObject = stream;
+    try { await video.play(); } catch (e) { ev('映像停止', '再生を始められない: ' + e.name); }
+    track.addEventListener('ended', () => { ev('映像停止', 'カメラが終了した（ended）'); camState = 'off'; track = null; stream = null; });
+    track.addEventListener('mute', () => ev('映像停止', '映像が来なくなった（mute）'));
+    track.addEventListener('unmute', () => ev('映像停止', '映像が戻った（unmute）'));
+    const s = track.getSettings ? track.getSettings() : {};
+    camRes = (s.width || '?') + 'x' + (s.height || '?');
+    camState = 'on';
+    prevGray = null; lastVideoTime = -1; videoFrozen = false;
+    ev('カメラ開始', reason + '／' + camRes + '／' + (s.frameRate ? Math.round(s.frameRate) + 'fps' : '') + (s.facingMode ? '／' + s.facingMode : ''));
+    if (reason === '手動') store.set('bat0', null);   // 電池の減りは、手で開始した時点から測り直す
+    if (!camStartedOnce) {
+      camStartedOnce = true;
+      setCheck('c1', 'ok', '使える（' + camRes + '）');
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      ev('機能確認', 'カメラで設定できる項目: ' + JSON.stringify(pickCaps(caps)));
+    }
+    if (S.lockExposure) await lockExposure(true);
+    hideMsg();
+    startAnalyze();
+    return true;
+  } catch (e) {
+    camState = 'error'; lastCamErrorAt = Date.now();
+    ev('カメラ開始失敗', reason + '／' + e.name + ': ' + e.message);
+    if (reason === '手動' || !checks.c1 || checks.c1.s !== 'ok') {
+      setCheck('c1', 'ng', e.name + '：' + explainCamError(e) + (inIframe() ? '（GASの枠の中）' : ''));
+    }
+    showMsg('カメラを開始できません：' + e.name + '<br>' + explainCamError(e));
+    return false;
+  }
+}
+
+function explainCamError(e) {
+  if (e.name === 'NotAllowedError') return inIframe() && !policyAllows('camera')
+    ? 'GASの枠がカメラを許可していない可能性が高い → 案B（GASの外に置く）が必要'
+    : 'カメラの使用が許可されていない。Chromeのサイト設定でカメラを「許可」にして再読み込み';
+  if (e.name === 'NotFoundError') return 'カメラが見つからない';
+  if (e.name === 'NotReadableError') return '別のアプリがカメラを使っている可能性';
+  if (e.name === 'OverconstrainedError') return '要求した解像度に対応していない';
+  return e.message;
+}
+
+function stopCamera(reason) {
+  stopAnalyze();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; track = null; video.srcObject = null; prevGray = null;
+  if (camState !== 'off') ev('カメラ停止', reason);
+  camState = 'off';
+}
+
+function pickCaps(c) {
+  const keys = ['width', 'height', 'frameRate', 'facingMode', 'exposureMode', 'exposureTime', 'exposureCompensation', 'whiteBalanceMode', 'focusMode', 'iso', 'torch', 'zoom'];
+  const o = {};
+  keys.forEach(k => { if (c && c[k] !== undefined) o[k] = c[k]; });
+  return o;
+}
+
+// ---------- ④ 露出の固定 ----------
+async function lockExposure(silent) {
+  if (!track) { if (!silent) alert('先にカメラを開始してください'); return; }
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const modes = caps.exposureMode || [];
+  const before = track.getSettings ? track.getSettings() : {};
+  try {
+    const adv = {};
+    if (modes.indexOf('manual') >= 0) {
+      adv.exposureMode = 'manual';
+      if (before.exposureTime) adv.exposureTime = before.exposureTime;   // 今の明るさのまま固定する
+    } else if (modes.indexOf('single-shot') >= 0) {
+      adv.exposureMode = 'single-shot';                                   // 1回だけ自動で合わせて、その後は固定
+    } else {
+      throw new Error('この端末のカメラは露出の固定に対応していない（選べる方式: ' + (modes.join(',') || 'なし') + '）');
+    }
+    const wb = caps.whiteBalanceMode || [];
+    if (wb.indexOf('manual') >= 0) adv.whiteBalanceMode = 'manual';
+    else if (wb.indexOf('single-shot') >= 0) adv.whiteBalanceMode = 'single-shot';
+    await track.applyConstraints({ advanced: [adv] });
+    const after = track.getSettings();
+    const note = '露出: ' + (before.exposureMode || '?') + '→' + (after.exposureMode || '?') +
+      (after.whiteBalanceMode ? '／色: ' + after.whiteBalanceMode : '');
+    const done = after.exposureMode === adv.exposureMode;
+    ev('露出', (done ? '固定できた' : '指示は通ったが方式が変わっていない') + '（' + note + '）');
+    if (!silent) setCheck('c4', done ? 'ok' : 'ng', (done ? '固定できた。' : '方式が変わらない。') + note);
+    S.lockExposure = done; store.set('settings', S);
+  } catch (e) {
+    ev('露出', '固定できない：' + e.message);
+    if (!silent) setCheck('c4', 'ng', '固定できない：' + e.message + '（基準エリアで明るさの変化を吸収する方式にする）');
+    S.lockExposure = false; store.set('settings', S);
+  }
+}
+
+// ---------- 動きの解析（1秒に S.fps 回） ----------
+function startAnalyze() {
+  stopAnalyze();
+  analyzeTimer = setInterval(analyzeOnce, Math.max(100, 1000 / (Number(S.fps) || 2)));
+}
+function stopAnalyze() { if (analyzeTimer) clearInterval(analyzeTimer); analyzeTimer = null; }
+
+function analyzeOnce() {
+  if (camState !== 'on' || video.readyState < 2) return;
+  const t0 = performance.now();
+  ctx.drawImage(video, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  const g = new Uint8Array(W * H);
+  let sum = 0;
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) {
+    const y = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;   // 白黒にする（明るさ）
+    g[j] = y; sum += y;
+  }
+  const bright = sum / g.length;
+  acc.nb++; acc.sumBright += bright; live.bright = bright;
+  if (prevGray) {
+    const th = Number(S.pixDiff) || 25;
+    let changed = 0;
+    for (let j = 0; j < g.length; j++) if (Math.abs(g[j] - prevGray[j]) > th) changed++;
+    const pct = changed / g.length * 100;
+    acc.n++; acc.sumPct += pct;
+    if (pct >= (Number(S.motionPct) || 2)) acc.moving++;
+    live.pct = pct;
+  }
+  prevGray = g;
+  const ms = performance.now() - t0;
+  minute.n++; minute.procSum += ms; if (ms > minute.procMax) minute.procMax = ms;
+}
+
+// 10秒の区切りごとに1行にまとめる
+function closeWindow(endMs) {
+  if (acc.nb > 0) {
+    const ratio = acc.n ? Math.round(acc.moving / acc.n * 100) : 0;
+    const avgPct = acc.n ? Math.round(acc.sumPct / acc.n * 10) / 10 : 0;
+    const bright = Math.round(acc.sumBright / acc.nb);
+    rowsQ.push([endMs, ratio, avgPct, bright, acc.n]);
+    if (rowsQ.length > MAX_ROWS) rowsQ.splice(0, rowsQ.length - MAX_ROWS);
+    store.set('rowsQ', rowsQ);
+    minute.motionSum += ratio; minute.rows++; minute.bright = bright;
+    // 映像が止まっていないか（10秒間、映像の時刻が進んでいなければ止まっている）
+    const vt = video.currentTime;
+    if (camState === 'on' && lastVideoTime >= 0 && vt === lastVideoTime) {
+      if (!videoFrozen) { videoFrozen = true; ev('映像停止', '映像が10秒以上進んでいない'); }
+      fixFrozen();
+    } else if (videoFrozen) { videoFrozen = false; ev('映像停止', '映像が進むようになった'); }
+    lastVideoTime = vt;
+  }
+  acc = newAcc();
+}
+
+// 映像が止まったら、カメラを開き直す（1分に1回まで）
+async function fixFrozen() {
+  if (Date.now() - lastFrozenFixAt < 60000) return;
+  lastFrozenFixAt = Date.now();
+  stopCamera('映像が止まったため開き直す');
+  const ok = await startCamera('映像停止からの開き直し');
+  ev('自動再開', '映像停止からの開き直し：' + (ok ? '成功' : '失敗'));
+}
+
+// ---------- ② 画面消灯の防止 ----------
+async function requestWake() {
+  if (!('wakeLock' in navigator)) {
+    wakeState = '非対応';
+    setCheck('cw', 'ng', 'この画面では使えない（非対応）。Androidの開発者向けオプション「スリープモードにしない」で代用');
+    return;
+  }
+  if (wakeState === '取得中' || document.visibilityState !== 'visible') return;
+  try {
+    wakeLock = await navigator.wakeLock.request('screen');
+    wakeState = '取得中';
+    wakeLock.addEventListener('release', () => { wakeState = '解放'; ev('画面消灯防止', '解放された'); });
+    ev('画面消灯防止', '取得した');
+    if (!checks.cw || checks.cw.s !== 'ok') setCheck('cw', 'ok', '使える');
+  } catch (e) {
+    wakeState = '拒否';
+    ev('画面消灯防止', '取得できない：' + e.name + ': ' + e.message);
+    setCheck('cw', 'ng', e.name + '（' + (inIframe() && !policyAllows('screen-wake-lock') ? 'GASの枠が許可していない' : e.message) +
+      '）。Androidの開発者向けオプション「スリープモードにしない」で代用');
+  }
+}
+
+// ---------- 送信 ----------
+function callServer(payload) {
+  return new Promise((resolve, reject) => {
+    if (CFG.mode === 'gas') {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).p0Send(payload);
+    } else if (CFG.mode === 'post') {
+      fetch(CFG.api, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload) })
+        .then(r => r.json()).then(j => j && j.ok ? resolve(j) : reject(new Error((j && j.error) || '返事が不正'))).catch(reject);
+    } else {
+      resolve({ ok: true, local: true });   // 記録先なし（端末の中だけで動かす試験）
+    }
+  });
+}
+
+function stateLabel(now) {
+  if (restartTestUntil > now) return '再開テスト中';
+  if (camState === 'on') return '計測中';
+  if (camState === 'error') return 'カメラ異常';
+  return S.mode === 'stop' ? '停止中' : '待機中';
+}
+
+async function sendNow(force) {
+  const now = Date.now();
+  if (sending && now - sendStartedAt < 90000) return;   // 返事が90秒来なければ、送信中の印を外してやり直す
+  sending = true; sendStartedAt = now;
+  const nRows = Math.min(rowsQ.length, BATCH_ROWS);
+  const nEv = eventsQ.length;
+  const mem = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : '';
+  const beat = {
+    t: now, state: stateLabel(now), samples: minute.n,
+    procAvg: minute.n ? Math.round(minute.procSum / minute.n * 10) / 10 : '',
+    procMax: minute.n ? Math.round(minute.procMax * 10) / 10 : '',
+    motionAvg: minute.rows ? Math.round(minute.motionSum / minute.rows) : '',
+    bright: minute.rows ? minute.bright : '',
+    wake: wakeState, vis: document.visibilityState,
+    battery: battery ? Math.round(battery.level * 100) : '', charging: battery ? battery.charging : '',
+    memMB: mem, queue: rowsQ.length, uptimeMin: Math.round((now - pageStart) / 60000),
+    camRes: camState === 'on' ? camRes : '', video: camState === 'on' ? (videoFrozen ? '止まっている' : '進んでいる') : '',
+    exposure: track && track.getSettings ? (track.getSettings().exposureMode || '') : '', ver: PAGE_VER,
+  };
+  minute = newMinute();
+  const payload = { k: CFG.k, deviceId: deviceId, batchId: deviceId + '-' + now, beat: beat,
+    rows: rowsQ.slice(0, nRows), events: eventsQ.slice(0, nEv) };
+  try {
+    const res = await callServer(payload);
+    rowsQ.splice(0, nRows); eventsQ.splice(0, nEv);
+    store.set('rowsQ', rowsQ); store.set('eventsQ', eventsQ);
+    if (res && res.serverTime) skewSec = Math.round((now - res.serverTime) / 1000);
+    if (failStreak > 0) ev('送信復旧', failStreak + '回失敗した後に送れた');
+    failStreak = 0; lastSendOk = true; lastSendAt = now;
+  } catch (e) {
+    failStreak++; lastSendOk = false; lastSendAt = now;
+    if (failStreak === 1) ev('送信失敗', (e && e.message) || String(e));
+  } finally {
+    sending = false;
+  }
+}
+
+// ---------- 1秒ごとの見回り ----------
+async function tick() {
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  // ページが止められていた（裏に回った・画面が消えた等）ことの検知
+  if (nowMs - lastTick > 15000) {
+    ev('途切れ', Math.round((nowMs - lastTick) / 1000) + '秒間、ページが止まっていた');
+    runSince = null;
+  }
+  lastTick = nowMs;
+
+  // 10秒の区切り
+  const win = Math.floor(nowMs / RECORD_MS);
+  if (win !== lastWindow) { closeWindow(win * RECORD_MS); lastWindow = win; }
+
+  // 時間割に合わせてカメラを開始・停止
+  const want = shouldMeasure(now);
+  // カメラ異常のままなら、5分おきに開き直しを試す
+  if (want && camState === 'error' && nowMs - lastCamErrorAt > 5 * 60000) camState = 'off';
+  if (want && camState === 'off') {
+    const wasTest = restartTestUntil && restartTestUntil <= nowMs;
+    const ok = await startCamera(wasTest ? '自動再開テスト' : '時間割による自動開始');
+    if (wasTest) {
+      restartTestUntil = 0;
+      setCheck('c5', ok ? 'ok' : 'ng', ok ? '触らずに再開できた' : '再開できなかった（出来事の「カメラ開始失敗」を参照）。夜もカメラを止めない方式にする');
+      ev('自動再開', 'テストの結果：' + (ok ? '成功' : '失敗'));
+    }
+  } else if (!want && camState === 'on') {
+    stopCamera(restartTestUntil > nowMs ? '自動再開テストのため停止' : '時間割による停止');
+  }
+
+  // 連続して計測している時間（② 連続2時間）
+  if (camState === 'on' && document.visibilityState === 'visible' && !videoFrozen) {
+    if (!runSince) runSince = nowMs;
+    const min = Math.floor((nowMs - runSince) / 60000);
+    if (min > runBestMin) {
+      runBestMin = min; store.set('runBestMin', runBestMin);
+      if (min >= 120 && (!checks.c2 || checks.c2.s !== 'ok')) setCheck('c2', 'ok', '2時間以上、止まらずに計測できた');
+      else if (min < 120 && min % 10 === 0) setCheck('c2', 'run', '計測中：最長 ' + min + '分（120分で合格）');
+    }
+  } else if (camState !== 'on') {
+    runSince = null;
+  }
+
+  // ③ 電池（計測を始めてからの減り方）
+  if (battery && camState === 'on') {
+    const b0 = store.get('bat0', null);
+    const lv = Math.round(battery.level * 100);
+    if (!b0) store.set('bat0', { t: nowMs, lv: lv });
+    else {
+      const h = (nowMs - b0.t) / 3600000;
+      if (h >= 0.25 && nowMs - lastBatCheckAt >= 5 * 60000) {
+        lastBatCheckAt = nowMs;
+        const rate = Math.round((lv - b0.lv) / h * 10) / 10;
+        setCheck('c3', rate >= -1 ? 'ok' : 'ng', b0.lv + '%→' + lv + '%（1時間あたり ' + rate + '%、' + (battery.charging ? '充電中' : '充電していない') + '）');
+      }
+    }
+  }
+
+  // 送信（計測中は S.sendSec ごと、待機中は5分ごと）
+  const interval = camState === 'on' ? (Number(S.sendSec) || 60) * 1000 : WAIT_SEND_MS;
+  if (nowMs - lastSendAt >= interval) sendNow();
+
+  // 毎日の再読み込み
+  if (S.reloadAt && hhmm(now) === S.reloadAt && store.get('reloadDay', '') !== now.toDateString()) {
+    store.set('reloadDay', now.toDateString());
+    doReload('毎日の再読み込み');
+  }
+
+  // 触らない時間が続いたら暗くする
+  if (nowMs - lastTouch > (Number(S.dimSec) || 30) * 1000 && $('settings').style.display === 'none' && !video.classList.contains('preview')) {
+    $('dimmer').classList.add('show');
+  }
+  render(now);
+}
+
+async function doReload(reason) {
+  ev('再読み込み', reason + '：再読み込みします');
+  try { sessionStorage.setItem('p0_reloading', reason); } catch (e) {}
+  store.set('reloadPending', { reason: reason, t: Date.now() });
+  await sendNow(true);
+  location.reload();
+}
+
+// ---------- 画面の更新 ----------
+function render(now) {
+  const t = hhmmss(now);
+  $('clock').textContent = t;
+  const st = stateLabel(now.getTime());
+  const el = $('state');
+  el.textContent = st + (st === '待機中' ? '（' + S.start + '〜' + S.end + ' に計測）' : '');
+  el.className = 'state ' + (st === '計測中' ? 'on' : st === 'カメラ異常' ? 'err' : st === '再開テスト中' ? 'test' : 'wait');
+  $('dClock').textContent = t.slice(0, 5);
+  $('dState').textContent = st + (lastSendOk === false ? ' ／ 送信失敗' : '');
+  $('motionBar').style.width = Math.min(100, live.pct * 4) + '%';
+  $('motionText').textContent = camState === 'on'
+    ? '動き ' + live.pct.toFixed(1) + '%（' + S.motionPct + '%以上で「動きあり」）／ 明るさ ' + Math.round(live.bright)
+    : '動き —';
+  $('vSend').innerHTML = lastSendAt
+    ? hhmmss(new Date(lastSendAt)) + ' ' + (lastSendOk ? '<span class="ok">✓</span>' : '<span class="ng">✗ ' + failStreak + '回</span>')
+    : '—';
+  $('vQueue').textContent = rowsQ.length + '行 ／ 出来事' + eventsQ.length + '件';
+  $('vBat').textContent = battery ? Math.round(battery.level * 100) + '% ' + (battery.charging ? '充電中' : '充電していない') : '取れない';
+  $('vWake').innerHTML = wakeState === '取得中' ? '<span class="ok">取得中</span>' : '<span class="warn">' + wakeState + '</span>';
+  const runMin = runSince ? Math.floor((now.getTime() - runSince) / 60000) : 0;
+  $('vRun').textContent = runMin + '分（最長 ' + runBestMin + '分）';
+  $('vProc').textContent = minute.n ? (minute.procSum / minute.n).toFixed(1) + 'ms（' + minute.n + '回）' : '—';
+  $('vCam').textContent = camState === 'on' ? camRes + (videoFrozen ? ' 止まっている' : '') : camState === 'error' ? '異常' : '停止';
+  $('vDest').textContent = (CFG.mode === 'gas' ? 'GAS' : CFG.mode === 'post' ? 'GAS（外から送信）' : '端末内だけ') +
+    (skewSec !== null && Math.abs(skewSec) >= 60 ? '／時計のずれ ' + skewSec + '秒' : '');
+}
+
+function showMsg(html) { const m = $('msg'); m.innerHTML = html; m.classList.add('show'); }
+function hideMsg() { $('msg').classList.remove('show'); }
+
+// ---------- 端末の機能確認 ----------
+function inIframe() { try { return window.self !== window.top; } catch (e) { return true; } }
+function policyAllows(feature) {
+  const p = document.permissionsPolicy || document.featurePolicy;
+  try { return p ? p.allowsFeature(feature) : null; } catch (e) { return null; }
+}
+async function checkFeatures() {
+  const f = {
+    ページ版: PAGE_VER, 記録先: CFG.mode, 枠の中: inIframe(), 安全な接続: window.isSecureContext,
+    カメラ機能: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+    '枠の許可:camera': policyAllows('camera'), '枠の許可:screen-wake-lock': policyAllows('screen-wake-lock'),
+    '枠の許可:battery': policyAllows('battery'),
+    画面消灯防止機能: 'wakeLock' in navigator, 電池情報機能: 'getBattery' in navigator, メモリ情報: !!performance.memory,
+    ブラウザ: navigator.userAgent,
+  };
+  try {
+    if (navigator.permissions) f['カメラの許可状態'] = (await navigator.permissions.query({ name: 'camera' })).state;
+  } catch (e) { f['カメラの許可状態'] = '取れない'; }
+  if ('getBattery' in navigator) {
+    try {
+      battery = await navigator.getBattery();
+      f['電池'] = Math.round(battery.level * 100) + '% ' + (battery.charging ? '充電中' : '充電していない');
+    } catch (e) { f['電池'] = '取れない: ' + e.name; }
+  }
+  if (!battery) setCheck('c3', 'ng', '電池の情報が取れない（' + (inIframe() ? 'GASの枠の中では取れない可能性' : 'ブラウザが対応していない') + '）。電池の減りは端末の設定画面で目視');
+  $('feat').textContent = Object.keys(f).map(k => k + '：' + f[k]).join('\n');
+  ev('機能確認', JSON.stringify(f));
+  return f;
+}
+
+// ---------- 設定画面 ----------
+const FIELDS = [['sDevice', null], ['sMode', 'mode'], ['sStart', 'start'], ['sEnd', 'end'], ['sFps', 'fps'], ['sPix', 'pixDiff'],
+  ['sMot', 'motionPct'], ['sSend', 'sendSec'], ['sReload', 'reloadAt'], ['sDim', 'dimSec'], ['sRestartMin', 'restartMin']];
+function openSettings() {
+  FIELDS.forEach(([id, key]) => { $(id).value = key ? S[key] : deviceId; });
+  $('settings').style.display = 'block';
+}
+function saveSettings() {
+  const old = JSON.stringify(S);
+  FIELDS.forEach(([id, key]) => {
+    const v = $(id).value;
+    if (!key) { if (v.trim()) { deviceId = v.trim(); store.set('device', deviceId); } return; }
+    S[key] = (typeof DEFAULTS[key] === 'number') ? (Number(v) || DEFAULTS[key]) : v;
+  });
+  store.set('settings', S);
+  if (old !== JSON.stringify(S)) ev('設定変更', JSON.stringify(S));
+  if (camState === 'on') startAnalyze();   // 解析の回数を変えたときのため
+  $('settings').style.display = 'none';
+  $('devLabel').textContent = deviceId;
+}
+
+// ---------- ボタン ----------
+$('bStart').onclick = async () => {
+  requestWake();
+  if (camState === 'on') { alert('カメラは動いています'); return; }
+  if (S.mode === 'stop' || !shouldMeasure(new Date())) {
+    if (confirm('今は計測の時間外です。「常に計測（耐久テスト）」に切り替えて始めますか？')) {
+      S.mode = 'always'; store.set('settings', S); ev('設定変更', '計測のしかた→常に計測');
+    } else return;
+  }
+  startCamera('手動');
+};
+$('bPreview').onclick = () => {
+  if (camState !== 'on') { alert('先にカメラを開始してください'); return; }
+  video.classList.add('preview');
+  setTimeout(() => video.classList.remove('preview'), 10000);
+};
+$('bExpo').onclick = () => lockExposure(false);
+$('bRestart').onclick = () => {
+  if (camState !== 'on') { alert('先にカメラを開始してください'); return; }
+  const min = Number(S.restartMin) || 3;
+  if (!confirm('カメラを ' + min + '分止めて、その後に自動で開始できるかを試します。止めている間は触らないでください。')) return;
+  restartTestUntil = Date.now() + min * 60000;
+  ev('自動再開', 'テスト開始：' + min + '分止める');
+  setCheck('c5', 'run', min + '分後に自動で開始します');
+};
+$('bReload').onclick = () => {
+  if (camState !== 'on') { alert('先にカメラを開始してください（開始できる状態で試します）'); return; }
+  if (!confirm('ページを読み込み直して、触らずにカメラが再開するかを試します。')) return;
+  if (S.mode === 'schedule' && !shouldMeasure(new Date())) { S.mode = 'always'; store.set('settings', S); }
+  doReload('再読み込みテスト');
+};
+$('bSettings').onclick = openSettings;
+$('bSave').onclick = saveSettings;
+$('bClose').onclick = () => { $('settings').style.display = 'none'; };
+$('bClear').onclick = () => {
+  if (!confirm('画面の「検証の結果」と最長記録を消して、最初から測り直しますか？（送った記録は消えません）')) return;
+  checks = {}; store.set('checks', checks); runBestMin = 0; store.set('runBestMin', 0); store.set('bat0', null);
+  ev('設定変更', '検証の結果を消した'); renderChecks();
+};
+
+// 触ったら明るくする（暗いときの最初のタップは明るくするだけ）
+function touched() { lastTouch = Date.now(); }
+document.addEventListener('pointerdown', touched, true);
+$('dimmer').addEventListener('click', e => { e.stopPropagation(); $('dimmer').classList.remove('show'); lastTouch = Date.now(); });
+
+document.addEventListener('visibilitychange', () => {
+  ev('表示状態', document.visibilityState === 'visible' ? '表に出た' : '隠れた（' + document.visibilityState + '）');
+  if (document.visibilityState === 'visible') requestWake();
+});
+window.addEventListener('error', e => ev('エラー', (e.message || '') + ' @' + (e.lineno || '')));
+window.addEventListener('unhandledrejection', e => ev('エラー', 'Promise: ' + ((e.reason && e.reason.message) || e.reason)));
+
+// ---------- 起動 ----------
+(async function init() {
+  $('devLabel').textContent = deviceId;
+  renderChecks();
+  let reloaded = '';
+  try { reloaded = sessionStorage.getItem('p0_reloading') || ''; sessionStorage.removeItem('p0_reloading'); } catch (e) {}
+  const pending = store.get('reloadPending', null);
+  if (!reloaded && pending && Date.now() - pending.t < 10 * 60000) reloaded = pending.reason;   // sessionStorage が消える端末のため
+  store.set('reloadPending', null);
+  ev('ページ起動', reloaded ? '再読み込み後（' + reloaded + '）' : '通常の起動');
+  await checkFeatures();
+  requestWake();
+  // 時間内なら、触らずにカメラを開始してみる（翌朝の自動開始・再読み込み後の再開の確認を兼ねる）
+  if (shouldMeasure(new Date())) {
+    const ok = await startCamera(reloaded ? '再読み込み後の自動開始' : 'ページ起動時の自動開始');
+    if (reloaded === '再読み込みテスト') {
+      setCheck('c5r', ok ? 'ok' : 'ng', ok ? '読み込み直した後、触らずに開始できた' : '読み込み直した後に開始できなかった。毎日の再読み込みは使わない');
+    }
+    if (!ok) showMsg('カメラを自動で開始できませんでした。「カメラを開始」を押してください。');
+  } else if (reloaded === '再読み込みテスト') {
+    setCheck('c5r', 'ng', '時間外のため試せなかった');
+  }
+  setInterval(tick, 1000);
+  render(new Date());
+})();
+</script>
+</body>
+</html>
