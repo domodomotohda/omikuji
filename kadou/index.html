@@ -4,6 +4,7 @@
   詳細な変更履歴: 修正履歴/39_稼働モニター/CHANGELOG.md
   設計案: 修正履歴/39_稼働モニター/設計案.md
 
+  2026-12-11 カメラの向き（背面／前面）を設定から受け取る（変わったらカメラを掛け直す）。分析画面の「スマホのページを読み込み直す」で読み込み直す（p3-v1.1）
   2026-12-11 Phase 3：確認用の画像（5分ごと・機械が止まった／動き出した時・朝の基準）を横640pxのJPEGで撮って1枚ずつ送る（p3-v1.0）
   2026-12-09 Phase 1：エリア（基準＋最大6か所）ごとの動き・エリアの設定画面・設定をGASから受け取る・曜日と休業日（p1-v1.0）
   2026-12-09 露出の固定の判定を直す（自動でなくなれば成功。Androidは 'none' と返す）。開き直したら固定した露出時間で掛け直す（v0.2）
@@ -139,7 +140,7 @@
 // URL の api=（GASの exec のURL）と k=（端末用の鍵）で送り先を決める。どちらも無ければ端末の中だけで動く（試験用）
 // ============================================================
 'use strict';
-const PAGE_VER = 'p3-v1.0';
+const PAGE_VER = 'p3-v1.1';
 const RECORD_MS = 10000;           // 記録の間隔（10秒・固定）
 const WAIT_SEND_MS = 5 * 60000;    // 待機中の生存の合図の間隔
 const MAX_ROWS = 20000, MAX_EVENTS = 1000, BATCH_ROWS = 2000;
@@ -159,7 +160,8 @@ const store = {
 // GASから配られる設定（届くまではこの既定値。GASの設定シートの既定と同じ）
 const SRV_DEFAULT = { start: '08:00', end: '20:00', days: '月火水木金土', holidays: [], fps: 2, pixDiff: 25, motionPct: 2,
   sendSec: 60, reloadAt: '07:55', stopMin: 15, batWarn: 30, areas: [], ver: '',
-  imgEvery: 5, imgChangeMax: 60, th: 30, confirm: 3 };   // 画像：定時の間隔（分・0で撮らない）・状態が変わった時の1日の上限・止まった／動き出したの判定（3901 と同じ値）
+  imgEvery: 5, imgChangeMax: 60, th: 30, confirm: 3,
+  cam: 'environment', reloadReq: 0 };   // カメラの向き（environment＝背面・user＝前面）・遠隔の再読み込みが押された時刻（ms）   // 画像：定時の間隔（分・0で撮らない）・状態が変わった時の1日の上限・止まった／動き出したの判定（3901 と同じ値）
 let SRV = Object.assign({}, SRV_DEFAULT, store.get('srv', {}));
 // この端末だけの設定
 const LOCAL_DEFAULT = { mode: 'schedule', dimSec: 30, lockExposure: false, lockedExposureTime: null };
@@ -289,7 +291,7 @@ async function startCamera(reason) {
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 10, max: 15 } },
+      video: { facingMode: { ideal: SRV.cam === 'user' ? 'user' : 'environment' }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 10, max: 15 } },
     });
     track = stream.getVideoTracks()[0];
     video.srcObject = stream;
@@ -628,12 +630,14 @@ async function sendNow() {
 
 /** GASから届いた設定を使う（エリアを保存して送っている途中なら、エリアだけは端末の側を残す） */
 function applyServerCfg(c) {
-  const oldFps = SRV.fps, oldVer = SRV.ver;
+  const oldFps = SRV.fps, oldVer = SRV.ver, oldCam = SRV.cam || 'environment';
   const keepAreas = pendingAreas ? SRV.areas : null;
   SRV = Object.assign({}, SRV_DEFAULT, c);
   if (keepAreas) SRV.areas = keepAreas;
   store.set('srv', SRV);
   if (camState === 'on' && SRV.fps !== oldFps) startAnalyze();
+  // カメラの向きが変わったら止める（計測の時間内なら、次の見回りで新しい向きで開始する）
+  if ((SRV.cam || 'environment') !== oldCam && camState === 'on') stopCamera('カメラの向きを変えた（' + (SRV.cam === 'user' ? '前面' : '背面') + '）');
   buildMasks();
   if (oldVer !== SRV.ver) ev('設定の受信', '版 ' + SRV.ver + '／' + SRV.start + '〜' + SRV.end + '／' + SRV.days + '／エリア' + (SRV.areas || []).length + 'つ');
 }
@@ -668,6 +672,12 @@ async function tick() {
   if (SRV.reloadAt && hhmm(now) === SRV.reloadAt && store.get('reloadDay', '') !== now.toDateString() && nowMs - pageStart > 5 * 60000) {
     store.set('reloadDay', now.toDateString());
     doReload('毎日の再読み込み');
+  }
+  // 分析画面の「スマホのページを読み込み直す」（このページを開いた後に押されたものだけ。10分を過ぎた依頼は無視）
+  const rq = Number(SRV.reloadReq) || 0;
+  if (rq && rq > pageStart && nowMs >= rq - 60000 && nowMs - rq < 10 * 60000 && store.get('reloadReqDone', 0) !== rq) {
+    store.set('reloadReqDone', rq);
+    doReload('管理画面からの依頼');
   }
 
   // 触らない時間が続いたら暗くする（設定画面・エリアの設定を開いている間は暗くしない）
@@ -708,7 +718,7 @@ function render(now) {
   $('vQueue').textContent = rowsQ.length + '行 ／ 出来事' + eventsQ.length + '件 ／ 画像' + imgQ.length + '枚（送信済み' + imgSent + (imgDropped ? '・捨てた' + imgDropped : '') + '）';
   $('vBat').textContent = battery ? Math.round(battery.level * 100) + '% ' + (battery.charging ? '充電中' : '充電していない') : '取れない';
   $('vWake').innerHTML = wakeState === '取得中' ? '<span class="ok">取得中</span>' : '<span class="warn">' + wakeState + '</span>';
-  $('vCam').textContent = camState === 'on' ? camRes + (videoFrozen ? ' 止まっている' : '') : camState === 'error' ? '異常' : '停止';
+  $('vCam').textContent = camState === 'on' ? camRes + (SRV.cam === 'user' ? '・前面' : '') + (videoFrozen ? ' 止まっている' : '') : camState === 'error' ? '異常' : '停止';
   $('vProc').textContent = minute.n ? (minute.procSum / minute.n).toFixed(1) + 'ms（' + minute.n + '回）' : '—';
   $('vBright').textContent = camState === 'on' ? Math.round(live.bright) + (L.lockExposure ? '（露出固定）' : '') : '—';
   $('vCfg').textContent = (CFG.mode === 'post' ? (SRV.ver ? '版 ' + SRV.ver : '未受信') : '記録先なし') +
